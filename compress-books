@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+VERSION=1.0.0; PROGRAM=compress-books
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"; ROOT="$(cd "$(dirname "$SELF")" && pwd)"
+MAX_SIZE=1048576; PDF_MAX_SIZE=2097152; JPEG_QUALITY=85; MAX_WIDTH=1400; PDF_PROFILE=ebook
+OUTPUT_SUFFIX=_compressed; PARALLEL_JOBS=auto; WEBP_CONVERT=false
+DRY_RUN=false; RESUME=false; VERBOSE=false; FORCE_PDF=false; OUTPUT=; INPUT=; RUN_DIR=
+
+usage(){ cat <<'EOF'
+BoiForest Media Optimizer
+Usage: compress-books DIRECTORY [OPTIONS]
+
+  --max-size SIZE       Maximum file size: 500K, 1M, 2MB (default: 1M)
+  --pdf-max-size SIZE   Maximum PDF size (default: 2M)
+  --quality N           Initial image quality, 1-100 (default: 85)
+  --width PIXELS        Resize fallback maximum width (default: 1400)
+  --jobs N|auto         Parallel workers (default: auto)
+  --pdf-profile NAME    screen, ebook, printer, or prepress
+  --force-pdf           Aggressively downsample PDFs until target is reached
+  --output DIRECTORY    Output location (default: INPUT_compressed)
+  --config FILE         Configuration file (CLI options take precedence)
+  --dry-run             Report planned work without writing outputs
+  --resume              Skip files already present in output
+  --verbose             Print every file result
+  --webp                Convert JPG/PNG to WebP (explicit opt-in)
+  -h, --help            Show help
+  -V, --version         Show version
+EOF
+}
+die(){ printf 'Error: %s\n' "$*" >&2; exit 1; }
+warn(){ printf 'Warning: %s\n' "$*" >&2; }
+has(){ command -v "$1" >/dev/null 2>&1; }
+size_bytes(){ local v="${1^^}" n m=1; [[ "$v" =~ ^([0-9]+)(K|KB|KIB|M|MB|MIB|G|GB|GIB)?$ ]]||return 1; n="${BASH_REMATCH[1]}"; case "${BASH_REMATCH[2]:-}" in K|KB|KIB)m=1024;;M|MB|MIB)m=1048576;;G|GB|GIB)m=1073741824;;esac; printf %s "$((n*m))"; }
+
+load_config(){
+ local file="$1" line key value; [[ -r "$file" ]]||die "Unreadable config: $file"
+ while IFS= read -r line||[[ -n "$line" ]]; do
+  line="${line%%#*}"; [[ "$line" =~ ^[[:space:]]*$ ]]&&continue
+  [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]]||die "Invalid config line: $line"
+  key="${BASH_REMATCH[1]}"; value="${BASH_REMATCH[2]}"
+  case "$key" in MAX_SIZE|PDF_MAX_SIZE|JPEG_QUALITY|MAX_WIDTH|PDF_PROFILE|OUTPUT_SUFFIX|PARALLEL_JOBS|FORCE_PDF)printf -v "$key" %s "$value";;*)warn "Ignoring config key: $key";;esac
+ done < "$file"
+}
+validate(){
+ MAX_SIZE="$(size_bytes "$MAX_SIZE")"||die "Invalid --max-size"
+ PDF_MAX_SIZE="$(size_bytes "$PDF_MAX_SIZE")"||die "Invalid --pdf-max-size"
+ [[ "$JPEG_QUALITY" =~ ^[0-9]+$ ]]&&((JPEG_QUALITY>=1&&JPEG_QUALITY<=100))||die "Quality must be 1-100"
+ [[ "$MAX_WIDTH" =~ ^[1-9][0-9]*$ ]]||die "Width must be positive"
+ [[ "$PDF_PROFILE" =~ ^(screen|ebook|printer|prepress)$ ]]||die "Invalid PDF profile"
+ [[ "$FORCE_PDF" =~ ^(true|false)$ ]]||die "FORCE_PDF must be true or false"
+ [[ "$PARALLEL_JOBS" == auto||"$PARALLEL_JOBS" =~ ^[1-9][0-9]*$ ]]||die "Jobs must be auto or positive"
+}
+im(){ if has magick;then magick "$@";else convert "$@";fi; }
+valid_image(){ if has magick;then magick identify "$1";else identify "$1";fi >/dev/null 2>&1; }
+valid_pdf(){ gs -q -dNOPAUSE -dBATCH -sDEVICE=nullpage -- "$1" >/dev/null 2>&1; }
+result(){ printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4//$'\t'/ }" >"$RUN_DIR/results/$BASHPID"; [[ "$VERBOSE" == true ]]&&printf '%-10s %s\n' "$1" "$4"||:; }
+
+opt_jpeg(){
+ local s="$1" t="$2" q z c dim;local -a qualities dims
+ qualities=("$JPEG_QUALITY" 80 75 70 65 60 55 48 40 32 25 18 12)
+ # First preserve dimensions and reduce quality. Resize only after that fails.
+ for q in "${qualities[@]}";do ((q>JPEG_QUALITY))&&continue;c="$t.c.jpg";im "$s" -auto-orient -strip -interlace Plane -quality "$q" "$c" >/dev/null 2>&1||return 1;has jpegoptim&&jpegoptim --strip-all --all-progressive --quiet "$c" >/dev/null 2>&1||:;mv -f "$c" "$t";z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return 0;done
+ # The final small square bounds handle unusually tall/wide scans predictably.
+ dims=("$MAX_WIDTH" 1200 1000 800 640 480 360 240 160)
+ for dim in "${dims[@]}";do ((dim>MAX_WIDTH))&&continue;for q in 55 45 35 25 18 12;do c="$t.c.jpg";im "$s" -auto-orient -strip -resize "${dim}x${dim}>" -interlace Plane -quality "$q" "$c" >/dev/null 2>&1||return 1;has jpegoptim&&jpegoptim --strip-all --all-progressive --quiet "$c" >/dev/null 2>&1||:;mv -f "$c" "$t";z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return 0;done;done
+ return 1
+}
+opt_png(){
+ local s="$1" t="$2" dim z c;local -a dims; im "$s" -auto-orient -strip "$t" >/dev/null 2>&1||return 1
+ if has pngquant;then pngquant --force --strip --quality 55-90 --speed 1 -o "$t.q" -- "$t" >/dev/null 2>&1&&mv -f "$t.q" "$t"||rm -f "$t.q";fi
+ z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return 0
+ dims=("$MAX_WIDTH" 1200 1000 800 640 480 360 240 160)
+ for dim in "${dims[@]}";do ((dim>MAX_WIDTH))&&continue;c="$t.c.png";im "$s" -auto-orient -strip -resize "${dim}x${dim}>" "$c" >/dev/null 2>&1||return 1;if has pngquant;then pngquant --force --strip --quality 20-75 --speed 1 -o "$c.q" -- "$c" >/dev/null 2>&1&&mv -f "$c.q" "$c"||:;else im "$c" -colors 128 "$c.q.png" >/dev/null 2>&1&&mv -f "$c.q.png" "$c"||:;fi;mv -f "$c" "$t";z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return 0;done
+ return 1
+}
+opt_webp(){
+ local s="$1" t="$2" q dim z stage;local -a dims
+ for q in "$JPEG_QUALITY" 75 65 55 45 35 25 18 12 8;do ((q>JPEG_QUALITY))&&continue;cwebp -quiet -metadata none -q "$q" "$s" -o "$t" >/dev/null 2>&1||return 1;z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return 0;done
+ dims=("$MAX_WIDTH" 1200 1000 800 640 480 360 240 160)
+ for dim in "${dims[@]}";do ((dim>MAX_WIDTH))&&continue;stage="$t.stage.png";im "$s" -auto-orient -strip -resize "${dim}x${dim}>" "$stage" >/dev/null 2>&1||return 1;for q in 50 35 25 15 8;do cwebp -quiet -metadata none -q "$q" "$stage" -o "$t" >/dev/null 2>&1||return 1;z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&{ rm -f "$stage";return 0;};done;rm -f "$stage";done
+ return 1
+}
+opt_pdf(){
+ local s="$1" t="$2" p c z dpi;local -a ps dpis
+ case "$PDF_PROFILE" in prepress)ps=(prepress printer ebook screen);;printer)ps=(printer ebook screen);;ebook)ps=(ebook screen);;screen)ps=(screen);;esac
+ for p in "${ps[@]}";do c="$t.c.pdf";gs -q -dNOPAUSE -dBATCH -dSAFER -sDEVICE=pdfwrite -dCompatibilityLevel=1.6 -dDetectDuplicateImages=true -dCompressFonts=true -dPDFSETTINGS="/$p" -sOutputFile="$c" -- "$s" >/dev/null 2>&1||{ rm -f "$c";continue;};mv -f "$c" "$t";z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return;done
+ [[ "$FORCE_PDF" == true ]]||[[ -s "$t" ]]||return 1
+ [[ "$FORCE_PDF" == true ]]||return 0
+ # Last-resort force mode rasterizes every page into an 8-bit image PDF. This
+ # is deliberately destructive (text/search/link data is flattened), but makes
+ # the byte target predictable for scanned books where pdfwrite cannot help.
+ dpis=(96 84 72 60 48 36 24 18 12)
+ for dpi in "${dpis[@]}";do c="$t.c.pdf"
+  gs -q -dNOPAUSE -dBATCH -dSAFER -sDEVICE=pdfimage8 -r"$dpi" \
+   -sOutputFile="$c" -- "$s" >/dev/null 2>&1||{ rm -f "$c";continue;}
+  mv -f "$c" "$t";z="$(stat -c%s "$t")";((z<=MAX_SIZE))&&return 0
+ done
+ # Keep the final aggressive attempt so the worker can archive it separately.
+ return 2
+}
+worker(){
+ local s="$1" rel="$2" ext d t before after state=compressed rc large_dest
+ before="$(stat -c%s "$s" 2>/dev/null)"||{ result failed 0 0 "$rel";return;};ext="${s##*.}";ext="${ext,,}";[[ "$ext" == pdf ]]&&MAX_SIZE="$PDF_MAX_SIZE"
+ if [[ "$WEBP_CONVERT" == true&&"$ext" =~ ^(jpg|jpeg|png)$ ]];then rel="${rel%.*}.webp";ext=webp;fi;d="$OUTPUT/$rel";large_dest="$OUTPUT/large-pdf/$rel"
+ if [[ "$RESUME" == true&&-s "$d" ]];then result skipped "$before" "$(stat -c%s "$d")" "$rel";return;fi
+ if [[ "$RESUME" == true&&"$ext" == pdf&&"$FORCE_PDF" == true&&-s "$large_dest" ]];then result skipped "$before" "$(stat -c%s "$large_dest")" "large-pdf/$rel";return;fi
+ if [[ "$DRY_RUN" == true ]];then result planned "$before" "$before" "$rel";return;fi
+ mkdir -p "$(dirname "$d")";t="${d}.tmp.${BASHPID}.${ext}";trap 'rm -f "$t" "$t.c.jpg" "$t.c.png" "$t.c.png.q" "$t.c.png.q.png" "$t.c.pdf" "$t.q" "$t.stage.png"' RETURN
+ if ((before<=MAX_SIZE))&&[[ "$WEBP_CONVERT" != true ]];then cp -p "$s" "$t";[[ "$ext" == pdf ]]&&rm -f "$large_dest";mv -f "$t" "$d";result within-target "$before" "$before" "$rel";return;fi
+ case "$ext" in
+  jpg|jpeg)valid_image "$s"&&opt_jpeg "$s" "$t"||{ result failed "$before" 0 "$rel";return;};;
+  png)valid_image "$s"&&opt_png "$s" "$t"||{ result failed "$before" 0 "$rel";return;};;
+  webp)valid_image "$s"&&opt_webp "$s" "$t"||{ result failed "$before" 0 "$rel";return;};;
+  pdf)
+   valid_pdf "$s"||{ result failed "$before" 0 "$rel";return;}
+   if opt_pdf "$s" "$t";then :;else rc=$?;if ((rc==2))&&[[ -s "$t" ]];then after="$(stat -c%s "$t")";mkdir -p "$(dirname "$large_dest")";mv -f "$t" "$large_dest";result large-pdf "$before" "$after" "large-pdf/$rel";return;else result failed "$before" 0 "$rel";return;fi;fi;;
+ esac
+ [[ -s "$t" ]]||{ result failed "$before" 0 "$rel";return;};after="$(stat -c%s "$t")"
+ if [[ "$ext" != pdf ]]&&((after>MAX_SIZE));then result failed "$before" 0 "$rel";return;fi
+ if { ((after>=before))||((before<=MAX_SIZE));}&&[[ "$WEBP_CONVERT" != true ]];then cp -p "$s" "$t";after="$before";state=copied;fi
+ [[ "$ext" == pdf ]]&&rm -f "$large_dest";mv -f "$t" "$d";result "$state" "$before" "$after" "$rel"
+}
+export_worker(){ export OUTPUT RUN_DIR MAX_SIZE PDF_MAX_SIZE JPEG_QUALITY MAX_WIDTH PDF_PROFILE WEBP_CONVERT DRY_RUN RESUME VERBOSE FORCE_PDF;export -f has im valid_image valid_pdf result opt_jpeg opt_png opt_webp opt_pdf worker; }
+human(){ numfmt --to=iec-i --suffix=B "$1" 2>/dev/null||printf '%sB' "$1"; }
+
+main(){
+ local -a argv=("$@") files=() rels=() pa;local a cfg= i jobs images=0 pdfs=0 unsupported=0 start end pstat=0
+ for ((i=0;i<${#argv[@]};i++));do if [[ "${argv[i]}" == --config ]];then ((i+1<${#argv[@]}))||die "--config needs a file";cfg="${argv[i+1]}";fi;done
+ if [[ -n "$cfg" ]];then load_config "$cfg";elif [[ -r "$ROOT/config.conf" ]];then load_config "$ROOT/config.conf";elif [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/boiforest-media-optimizer/config.conf" ]];then load_config "${XDG_CONFIG_HOME:-$HOME/.config}/boiforest-media-optimizer/config.conf";fi
+ set -- "${argv[@]}";while (($#));do a="$1";shift;case "$a" in
+ --max-size)MAX_SIZE="${1:?value required}";shift;;--pdf-max-size)PDF_MAX_SIZE="${1:?value required}";shift;;--quality)JPEG_QUALITY="${1:?value required}";shift;;--width)MAX_WIDTH="${1:?value required}";shift;;--jobs)PARALLEL_JOBS="${1:?value required}";shift;;--pdf-profile)PDF_PROFILE="${1:?value required}";shift;;--force-pdf)FORCE_PDF=true;;--output)OUTPUT="${1:?value required}";shift;;--config)shift;;--dry-run)DRY_RUN=true;;--resume)RESUME=true;;--verbose)VERBOSE=true;;--webp)WEBP_CONVERT=true;;-h|--help)usage;exit;;-V|--version)echo "$PROGRAM $VERSION";exit;;--*)die "Unknown option: $a";;*)[[ -z "$INPUT" ]]||die "Only one input allowed";INPUT="$a";;esac;done
+ [[ -n "$INPUT"&&-d "$INPUT" ]]||die "Provide a valid input directory";INPUT="$(cd "$INPUT"&&pwd -P)";validate;OUTPUT="${OUTPUT:-${INPUT}${OUTPUT_SUFFIX}}";if [[ "$DRY_RUN" == true ]];then OUTPUT="$(readlink -m "$OUTPUT")";else mkdir -p "$OUTPUT";OUTPUT="$(cd "$OUTPUT"&&pwd -P)";fi;[[ "$OUTPUT" != "$INPUT" ]]||die "Output cannot equal input"
+ has parallel||die "Install GNU Parallel";has gs||die "Install Ghostscript";(has magick||has convert)||die "Install ImageMagick";has cwebp||die "Install webp"
+ RUN_DIR="$(mktemp -d)";mkdir "$RUN_DIR/results";local log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/boiforest-media-optimizer/logs";mkdir -p "$log_dir";local log="$log_dir/run-$(date +%Y%m%d-%H%M%S).log";trap 'echo "Interrupted. Use --resume." >&2;rm -rf "$RUN_DIR";exit 130' INT TERM HUP;trap 'rm -rf "$RUN_DIR"' EXIT
+ printf 'Scanning %s ...\n' "$INPUT";while IFS= read -r -d '' a;do [[ "$a" == "$OUTPUT"/* ]]&&continue;case "${a##*.}" in [jJ][pP][gG]|[jJ][pP][eE][gG]|[pP][nN][gG]|[wW][eE][bB][pP])((images+=1));;[pP][dD][fF])((pdfs+=1));;*)((unsupported+=1));continue;;esac;files+=("$a");rels+=("${a#"$INPUT"/}");done < <(find "$INPUT" -type f -print0)
+ printf 'Found %d images, %d PDFs.\n' "$images" "$pdfs";((${#files[@]}))||{ echo 'Nothing to process.';return;};jobs="$PARALLEL_JOBS";[[ "$jobs" == auto ]]&&jobs=100%;export_worker;pa=(--jobs "$jobs" --halt never --line-buffer);[[ -t 2&&"$VERBOSE" == false ]]&&pa+=(--bar);start="$(date +%s)";parallel "${pa[@]}" worker ::: "${files[@]}" :::+ "${rels[@]}"||pstat=$?;end="$(date +%s)"
+ local compressed=0 copied=0 within_target=0 skipped=0 failed=0 large_pdf=0 planned=0 original=0 final=0 st b f r saved ratio
+ while IFS=$'\t' read -r st b f r;do ((original+=b,final+=f))||:;case "$st" in compressed)((compressed+=1))||:;;copied)((copied+=1))||:;;within-target)((within_target+=1))||:;;skipped)((skipped+=1))||:;;large-pdf)((large_pdf+=1))||:;;failed)((failed+=1))||:;;planned)((planned+=1))||:;;esac;done < <(find "$RUN_DIR/results" -type f -exec cat {} +)
+ saved=$((original-final));((saved<0))&&saved=0;ratio=0.0;((original))&&ratio="$(awk -v a="$original" -v b="$final" 'BEGIN{printf "%.1f",(a-b)*100/a}')"
+ { printf '%s\n' '---------------------------------';printf 'Found Images      %d\nFound PDFs        %d\nCompressed        %d\nAlready <= target %d\nCopied (no gain)  %d\nLarge PDFs        %d\nSkipped/Resumed   %d\nUnsupported       %d\nFailed            %d\n' "$images" "$pdfs" "$compressed" "$within_target" "$copied" "$large_pdf" "$skipped" "$unsupported" "$failed";[[ "$DRY_RUN" == true ]]&&printf 'Planned           %d\n' "$planned";printf 'Original Size     %s\nOutput Size       %s\nSaved             %s (%s%%)\nElapsed Time      %dm %02ds\nOutput            %s\nLog               %s\n' "$(human "$original")" "$(human "$final")" "$(human "$saved")" "$ratio" "$(((end-start)/60))" "$(((end-start)%60))" "$OUTPUT" "$log";printf '%s\n' '---------------------------------';}|tee "$log";((failed==0&&pstat==0))
+}
+main "$@"
